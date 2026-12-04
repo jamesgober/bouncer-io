@@ -36,7 +36,7 @@ use crate::{
 };
 
 /// Most tickets a bouncer holds: the cell index has 24 bits per shard.
-const MAX_TICKETS: u32 = 1 << 24;
+const MAX_TICKETS: u32 = crate::registry::MAX_CELLS;
 /// Most shards.
 const MAX_SHARDS: u16 = 256;
 /// Most ban entries.

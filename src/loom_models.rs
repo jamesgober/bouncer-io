@@ -3,7 +3,8 @@
 //! L-6 concurrency counters, L-7 a request issued while its connection is
 //! released, L-8 the door against `revoke_and_ban`, L-9 a revocation against
 //! epoch moves from elsewhere, L-11 the door filter against bans and its own
-//! rebuilds. Built only under `--cfg bouncer_loom`.
+//! rebuilds, L-12 late counts against a connection cell reused as a request.
+//! Built only under `--cfg bouncer_loom`.
 
 use loom::{
     sync::{
@@ -20,7 +21,10 @@ use crate::{
     },
     directive::{ActorKind, Reason},
     hash::HashKey,
-    registry::{Cell, F_LIVE, F_REVOKED, KIND_CONNECTION, generation},
+    registry::{
+        Cell, F_LIVE, F_REVOKED, KIND_CONNECTION, KIND_REQUEST, PARENT_MASK, PRESENT_SHIFT,
+        generation, parent_word,
+    },
     revoke::RevocationEpoch,
     sync::{AtomicU64, Ordering, fence, update},
     ticket::mark_revoked,
@@ -264,7 +268,9 @@ fn loom_l7_request_issued_during_release_never_passes() {
             u64::from(gen0) << 32 | F_LIVE | KIND_CONNECTION,
             Ordering::Release,
         );
-        parent.link.store(u64::from(gen0) << 32, Ordering::Release);
+        parent
+            .children
+            .store(u64::from(gen0) << 32, Ordering::Release);
         let epoch = Arc::new(RevocationEpoch::new());
         let (p, e) = (Arc::clone(&parent), Arc::clone(&epoch));
         let releaser = thread::spawn(move || {
@@ -273,7 +279,7 @@ fn loom_l7_request_issued_during_release_never_passes() {
                 (generation(st) == gen0 && st & F_LIVE != 0).then_some(u64::from(next) << 32)
             });
             assert!(taken.is_ok());
-            let old = p.link.swap(u64::from(next) << 32, Ordering::AcqRel);
+            let old = p.children.swap(u64::from(next) << 32, Ordering::AcqRel);
             if generation(old) == gen0 && old as u32 > 0 {
                 e.bump();
             }
@@ -286,9 +292,12 @@ fn loom_l7_request_issued_during_release_never_passes() {
             if generation(st) != gen0 || st & F_LIVE == 0 {
                 return None;
             }
-            let counted = update(&parent2.link, Ordering::AcqRel, Ordering::Acquire, |l| {
-                (generation(l) == gen0).then(|| l.wrapping_add(1))
-            })
+            let counted = update(
+                &parent2.children,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+                |l| (generation(l) == gen0).then(|| l.wrapping_add(1)),
+            )
             .is_ok();
             if !counted {
                 return None;
@@ -421,5 +430,70 @@ fn loom_l11_filter_rebuilds_never_hide_a_held_key() {
         let reader = thread::spawn(move || f.maybe(&anchor, &[k]));
         writer.join().unwrap();
         assert_eq!(reader.join().unwrap(), 1, "a held key read as absent");
+    });
+}
+
+/// L-12 (D-149): a connection cell at generation `g` with one live request
+/// is released and reused at once as a request whose parent's index is `g`,
+/// the collision that once let a late uncount rewrite the new request's
+/// parent. Racing it: that old request's release (an uncount aimed at `g`)
+/// and an issue that checked the connection before the release (a count
+/// aimed at `g`). Neither may change the reused cell. The steps are those
+/// of `release_cell`, `Ticket::issue`, `uncount_child` and `count_child`.
+#[test]
+fn loom_l12_late_counts_never_touch_a_reused_cell() {
+    loom::model(|| {
+        let cell = Arc::new(Cell::new());
+        let g = generation(cell.state.load(Ordering::Relaxed));
+        cell.state.store(
+            u64::from(g) << 32 | F_LIVE | KIND_CONNECTION,
+            Ordering::Release,
+        );
+        cell.children
+            .store(u64::from(g) << 32 | 1, Ordering::Release);
+        let (parent_index, parent_gen) = (g, 9);
+        let c = Arc::clone(&cell);
+        let reuse = thread::spawn(move || {
+            let next = g + 1;
+            let taken = update(&c.state, Ordering::AcqRel, Ordering::Acquire, |st| {
+                (generation(st) == g && st & F_LIVE != 0).then_some(u64::from(next) << 32)
+            });
+            assert!(taken.is_ok());
+            c.children.swap(u64::from(next) << 32, Ordering::AcqRel);
+            // Reissued as a request under another connection.
+            c.children.store(u64::from(next) << 32, Ordering::Relaxed);
+            c.present_parent
+                .store(parent_word(parent_index, parent_gen), Ordering::Relaxed);
+            c.state.store(
+                u64::from(next) << 32 | F_LIVE | KIND_REQUEST,
+                Ordering::Release,
+            );
+        });
+        let c = Arc::clone(&cell);
+        let late_uncount = thread::spawn(move || {
+            let _ = update(&c.children, Ordering::AcqRel, Ordering::Acquire, |w| {
+                (generation(w) == g && w as u32 > 0).then(|| w - 1)
+            });
+        });
+        let c = Arc::clone(&cell);
+        let late_count = thread::spawn(move || {
+            let _ = update(&c.children, Ordering::AcqRel, Ordering::Acquire, |w| {
+                (generation(w) == g).then(|| w.wrapping_add(1))
+            });
+        });
+        reuse.join().unwrap();
+        late_uncount.join().unwrap();
+        late_count.join().unwrap();
+        assert_eq!(
+            cell.children.load(Ordering::Acquire),
+            u64::from(g + 1) << 32
+        );
+        let word = cell.present_parent.load(Ordering::Acquire);
+        assert_eq!(word >> PRESENT_SHIFT, 0);
+        assert_eq!(
+            word & PARENT_MASK,
+            parent_word(parent_index, parent_gen),
+            "a late count or uncount changed the reused request's parent"
+        );
     });
 }

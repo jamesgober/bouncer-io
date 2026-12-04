@@ -53,8 +53,12 @@ pub(crate) const P_ACCOUNT: u64 = 1 << 4;
 pub(crate) const P_TENANT: u64 = 1 << 5;
 pub(crate) const P_FINGERPRINT: u64 = 1 << 6;
 pub(crate) const PRESENT_SHIFT: u32 = 56;
-/// Low bits of `present_child` (unused; the latest request is in `K_LATEST`).
-pub(crate) const CHILD_MASK: u64 = 0xffff_ffff;
+/// Low 56 bits of `present_parent`: a request's parent connection, index
+/// (24 bits, below the ticket limit) and generation (32). All ones on a
+/// connection, which has none.
+pub(crate) const PARENT_MASK: u64 = (1 << PRESENT_SHIFT) - 1;
+/// The most cells a registry holds: a parent index fits in 24 bits.
+pub(crate) const MAX_CELLS: u32 = 1 << 24;
 
 /// Key word positions.
 pub(crate) const K_SOURCE: usize = 0;
@@ -74,17 +78,20 @@ pub(crate) const fn generation(state: u64) -> u32 {
 
 /// One ticket cell: two cache lines.
 ///
-/// `link` is, for a request, the parent connection's index and generation;
-/// for a connection, its own generation and the number of live requests.
-/// `present_child` holds the present-key bitmap in the high 8 bits and, for a
-/// connection, the index of its latest live request in the low 32.
+/// `children` is the cell's generation in the high 32 bits and, for a
+/// connection, its number of live requests in the low 32. It means the same
+/// on every kind of cell, so a late update aimed at an earlier generation
+/// (a request released after its connection, or counted while its
+/// connection was released) never matches whatever the cell holds now
+/// (D-149). `present_parent` holds the present-key bitmap in the high 8 bits
+/// and, for a request, its parent connection in the low 56 ([`PARENT_MASK`]).
 #[repr(align(64))]
 pub(crate) struct Cell {
     pub(crate) state: AtomicU64,
-    pub(crate) link: AtomicU64,
+    pub(crate) children: AtomicU64,
     pub(crate) seen: AtomicU64,
     pub(crate) conn: AtomicU64,
-    pub(crate) present_child: AtomicU64,
+    pub(crate) present_parent: AtomicU64,
     pub(crate) keys: [AtomicU64; 11],
 }
 
@@ -93,17 +100,28 @@ impl Cell {
         Cell {
             // Generation 1: a tag or id with generation 0 is never valid.
             state: AtomicU64::new(1u64 << 32),
-            link: AtomicU64::new(0),
+            children: AtomicU64::new(1u64 << 32),
             seen: AtomicU64::new(0),
             conn: AtomicU64::new(0),
-            present_child: AtomicU64::new(CHILD_MASK),
+            present_parent: AtomicU64::new(PARENT_MASK),
             keys: core::array::from_fn(|_| AtomicU64::new(0)),
         }
     }
 
     pub(crate) fn present(&self) -> u64 {
-        self.present_child.load(Ordering::Acquire) >> PRESENT_SHIFT
+        self.present_parent.load(Ordering::Acquire) >> PRESENT_SHIFT
     }
+
+    /// A request cell's parent connection: index and generation.
+    pub(crate) fn parent(&self) -> (u32, u32) {
+        let word = self.present_parent.load(Ordering::Relaxed) & PARENT_MASK;
+        ((word >> 32) as u32, word as u32)
+    }
+}
+
+/// The parent word of a request under the connection at `(index, gen_)`.
+pub(crate) const fn parent_word(index: u32, gen_: u32) -> u64 {
+    ((index as u64) << 32) | gen_ as u64
 }
 
 /// The free list of one shard: a range of global cell indices. Aligned to
@@ -189,6 +207,7 @@ pub(crate) struct Registry {
 impl Registry {
     pub(crate) fn new(shards: u32, per_shard: u32) -> Self {
         let total = shards * per_shard;
+        assert!(total <= MAX_CELLS, "a parent index must fit in 24 bits");
         Registry {
             cells: (0..total)
                 .map(|_| Cell::new())

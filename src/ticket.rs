@@ -23,12 +23,12 @@ use crate::{
     maintain::CloseKind,
     metrics::meter,
     registry::{
-        CHILD_MASK, CODE_SHIFT, Cell, F_CANCELLED, F_CHARGED, F_CLIENT_BOUND, F_DETACHED, F_IMMUNE,
+        CODE_SHIFT, Cell, F_CANCELLED, F_CHARGED, F_CLIENT_BOUND, F_DETACHED, F_IMMUNE,
         F_KEEP_CONNECTION, F_LIVE, F_PENDING_CLIENT, F_PROXY_HOP, F_REVOKED, F_TENANT_CHARGED,
         K_ACCOUNT, K_FINGERPRINT, K_LATEST, K_REQUEST, K_SESSION, K_SOURCE, K_TENANT,
         KIND_CONNECTION, KIND_REQUEST, NIL, P_ACCOUNT, P_FINGERPRINT, P_REQUEST, P_SESSION,
-        P_SOURCE, P_SOURCE_V6, P_TENANT, PRESENT_SHIFT, PROVENANCE_MASK, PROVENANCE_SHIFT, Shard,
-        generation,
+        P_SOURCE, P_SOURCE_V6, P_TENANT, PARENT_MASK, PRESENT_SHIFT, PROVENANCE_MASK,
+        PROVENANCE_SHIFT, Shard, generation, parent_word,
     },
     sync::{Ordering, fence, update},
     verdict::{Denial, DenialCode, Reference, Verdict},
@@ -307,15 +307,17 @@ impl Ticket {
             }
             None => cell.keys[K_LATEST].store(u64::from(NIL), Ordering::Relaxed),
         }
-        let (kind_bits, link) = match (issue.kind, issue.parent) {
-            (TicketKind::Request, Some((pi, pg))) => {
-                (KIND_REQUEST, (u64::from(pi) << 32) | u64::from(pg))
-            }
-            _ => (KIND_CONNECTION, u64::from(gen_) << 32),
+        let (kind_bits, parent) = match (issue.kind, issue.parent) {
+            (TicketKind::Request, Some((pi, pg))) => (KIND_REQUEST, parent_word(pi, pg)),
+            _ => (KIND_CONNECTION, PARENT_MASK),
         };
-        cell.link.store(link, Ordering::Relaxed);
-        cell.present_child
-            .store((present << PRESENT_SHIFT) | CHILD_MASK, Ordering::Relaxed);
+        // Every kind starts at its own generation with no children, so a
+        // late count or uncount aimed at an earlier generation of this cell
+        // finds nothing to change (D-149).
+        cell.children
+            .store(u64::from(gen_) << 32, Ordering::Relaxed);
+        cell.present_parent
+            .store((present << PRESENT_SHIFT) | parent, Ordering::Relaxed);
         let epoch = issue.epoch.unwrap_or_else(|| shard.epoch.load());
         let seen = if issue.flags & F_PENDING_CLIENT != 0 {
             SEEN_ALWAYS_CHECK
@@ -711,7 +713,7 @@ impl Ticket {
             crate::budgets::Charged::NONE
         };
         let present = write_source(cell, addr);
-        cell.present_child
+        cell.present_parent
             .fetch_or(present << PRESENT_SHIFT, Ordering::AcqRel);
         let generation_now = self.generation;
         let updated = update(&cell.state, Ordering::AcqRel, Ordering::Acquire, |st| {
@@ -1141,7 +1143,7 @@ impl Ticket {
             None => cell.keys[at].store(lo, Ordering::Relaxed),
         }
         let before = cell
-            .present_child
+            .present_parent
             .fetch_or(bit << PRESENT_SHIFT, Ordering::AcqRel);
         if (before >> PRESENT_SHIFT) & bit != 0 {
             // Another thread bound the same kind first.
@@ -1441,11 +1443,7 @@ pub(crate) fn issue_request(
     };
     // Count the child before it exists, so a concurrent release of the
     // parent cannot miss it.
-    let counted = update(&pcell.link, Ordering::AcqRel, Ordering::Acquire, |link| {
-        (generation(link) == parent_gen).then(|| link.wrapping_add(1))
-    })
-    .is_ok();
-    if !counted {
+    if !count_child(pcell, parent_gen) {
         return Err(BouncerError::Stale);
     }
     let first = shared.registry.shard_of(parent);
@@ -1529,8 +1527,7 @@ pub(crate) fn check_cell(
     let request = TicketKind::from_state(st) == TicketKind::Request;
     let mut parent_cell = None;
     if request {
-        let link = cell.link.load(Ordering::Relaxed);
-        let (pi, pg) = ((link >> 32) as u32, link as u32);
+        let (pi, pg) = cell.parent();
         let pcell = shared.registry.cell(pi);
         let pst = pcell.state.load(Ordering::Acquire);
         if generation(pst) != pg || pst & F_LIVE == 0 {
@@ -1625,8 +1622,7 @@ fn metered_key(
 /// The epoch moves when this revokes it: the connection's other requests
 /// and the connection itself may sit on their fast paths.
 fn revoke_parent(shared: &Shared, cell: &Cell, code: DenialCode) {
-    let link = cell.link.load(Ordering::Relaxed);
-    let (pi, pg) = ((link >> 32) as u32, link as u32);
+    let (pi, pg) = cell.parent();
     if mark_revoked(shared.registry.cell(pi), pg, code) {
         shared.epoch.bump();
     }
@@ -1725,10 +1721,9 @@ fn latest_child(
     }
     let child = shared.registry.cell(ci);
     let cst = child.state.load(Ordering::Acquire);
-    let link = child.link.load(Ordering::Relaxed);
-    let belongs = cst & F_LIVE != 0
-        && cst & 0xff == KIND_REQUEST
-        && link == ((u64::from(index) << 32) | u64::from(gen_));
+    let parent = child.present_parent.load(Ordering::Relaxed) & PARENT_MASK;
+    let belongs =
+        cst & F_LIVE != 0 && cst & 0xff == KIND_REQUEST && parent == parent_word(index, gen_);
     belongs.then_some((ci, generation(cst), cst))
 }
 
@@ -1747,7 +1742,7 @@ pub(crate) fn release_cell(shard: &Shard, index: u32, gen_: u32) -> bool {
         return false;
     };
     // The cell is ours now; the next issue overwrites this word.
-    let present_child = cell.present_child.load(Ordering::Acquire);
+    let present_parent = cell.present_parent.load(Ordering::Acquire);
     match TicketKind::from_state(st) {
         TicketKind::Connection => {
             // A swap, not a load and a store: the swap orders this release
@@ -1755,7 +1750,9 @@ pub(crate) fn release_cell(shard: &Shard, index: u32, gen_: u32) -> bool {
             // same word), which a load could only match with a sequentially
             // consistent fence that costs more than the swap (D-103; loom
             // model L-7 fails without it).
-            let old = cell.link.swap(u64::from(next_gen) << 32, Ordering::AcqRel);
+            let old = cell
+                .children
+                .swap(u64::from(next_gen) << 32, Ordering::AcqRel);
             if generation(old) == gen_ && old as u32 > 0 {
                 // Live requests remain: they must see their connection is gone
                 // (edge case 17: they are denied, reported as revoked because
@@ -1781,12 +1778,11 @@ pub(crate) fn release_cell(shard: &Shard, index: u32, gen_: u32) -> bool {
             if charged != crate::budgets::Charged::NONE {
                 shared
                     .budgets
-                    .release_connection(source_present(cell, present_child), charged);
+                    .release_connection(source_present(cell, present_parent), charged);
             }
         }
         TicketKind::Request => {
-            let link = cell.link.load(Ordering::Relaxed);
-            let (pi, pg) = ((link >> 32) as u32, link as u32);
+            let (pi, pg) = cell.parent();
             if st & F_PENDING_CLIENT != 0
                 && shared.sink.is_some()
                 && !shared.maintenance.reported_pending(index, gen_)
@@ -1814,7 +1810,7 @@ pub(crate) fn release_cell(shard: &Shard, index: u32, gen_: u32) -> bool {
                 );
                 shared
                     .budgets
-                    .release_connection(source_present(cell, present_child), charged);
+                    .release_connection(source_present(cell, present_parent), charged);
             }
         }
     }
@@ -1830,8 +1826,8 @@ pub(crate) fn release_cell(shard: &Shard, index: u32, gen_: u32) -> bool {
 }
 
 /// The source of a cell being released, from its saved present bits.
-fn source_present(cell: &Cell, present_child: u64) -> Option<IpAddr> {
-    let present = present_child >> PRESENT_SHIFT;
+fn source_present(cell: &Cell, present_parent: u64) -> Option<IpAddr> {
+    let present = present_parent >> PRESENT_SHIFT;
     (present & P_SOURCE != 0).then(|| read_source(cell, present))
 }
 
@@ -1896,14 +1892,25 @@ pub(crate) fn code_of(state: u64) -> DenialCode {
     DenialCode::from_number((state >> CODE_SHIFT) as u8)
 }
 
+/// Adds one live-request count to a connection cell, if it is still the
+/// same generation. The cell may have been released and reused since its
+/// state was checked: the generation in the children word decides (D-149).
+fn count_child(pcell: &Cell, parent_gen: u32) -> bool {
+    update(&pcell.children, Ordering::AcqRel, Ordering::Acquire, |c| {
+        (generation(c) == parent_gen).then(|| c.wrapping_add(1))
+    })
+    .is_ok()
+}
+
 /// Takes one live-request count from a connection cell, if it is still the
-/// same generation.
+/// same generation. The children word carries the generation on every kind
+/// of cell, so a cell released and reused since is never touched (D-149).
 fn uncount_child(shared: &Shared, parent: u32, parent_gen: u32) {
     let _ = update(
-        &shared.registry.cell(parent).link,
+        &shared.registry.cell(parent).children,
         Ordering::AcqRel,
         Ordering::Acquire,
-        |link| (generation(link) == parent_gen && link as u32 > 0).then(|| link - 1),
+        |c| (generation(c) == parent_gen && c as u32 > 0).then(|| c - 1),
     );
 }
 
@@ -1937,9 +1944,8 @@ impl Ticket {
             (st & 0xffff_ffff) | (u64::from(gen_) << 32),
             Ordering::Relaxed,
         );
-        if self.kind == TicketKind::Connection {
-            cell.link.store(u64::from(gen_) << 32, Ordering::Relaxed);
-        }
+        cell.children
+            .store(u64::from(gen_) << 32, Ordering::Relaxed);
         self.generation = gen_;
     }
 }
@@ -2043,5 +2049,38 @@ mod tests {
         assert_eq!(got, Some(r.index));
         drop(r);
         assert!(latest_child(shared, cell, conn.index, conn.generation, st).is_none());
+    }
+
+    #[test]
+    fn test_a_late_count_or_uncount_never_touches_a_reused_cell() {
+        // D-149: a connection's cell reused as a request at once. The old
+        // link word held the request's parent there, and a late uncount
+        // aimed at the connection decremented the parent's generation when
+        // the parent's index equalled the connection's old generation.
+        let b = Bouncer::builder()
+            .tickets(3)
+            .shards(1)
+            .budgets(Budgets::off())
+            .build()
+            .unwrap();
+        let _first = b.door(ip("192.0.2.1")).unwrap();
+        let p = b.door(ip("192.0.2.2")).unwrap();
+        let x = b.door(ip("192.0.2.3")).unwrap();
+        let (xi, xg) = (x.index, x.generation);
+        assert_eq!(p.index, xg, "the parent's index is the old generation");
+        drop(x);
+        let r = p.request(RequestId(1)).unwrap();
+        assert_eq!(r.index, xi, "the connection's cell is reused");
+        let shared = &p.shard.shared;
+        let before = r.cell().children.load(Ordering::Acquire);
+        uncount_child(shared, xi, xg);
+        assert!(!count_child(r.cell(), xg), "a late count finds nothing");
+        assert_eq!(r.cell().children.load(Ordering::Acquire), before);
+        assert_eq!(r.cell().parent(), (p.index, p.generation));
+        shared.epoch.bump();
+        assert!(
+            b.egress(r.tag()).is_pass(),
+            "the slow path finds its parent"
+        );
     }
 }

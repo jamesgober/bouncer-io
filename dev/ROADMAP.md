@@ -247,6 +247,14 @@ Status at 0.12.0 (the gateway's two requests, and serve-net 0.9):
 | A silent connection striking as a slow peer | Fixed in serve-net 0.8.4; bouncer's regression pair through serve-net 0.9: a silent connection is no strike, a trickled head still is |
 | Release candidates | The bind rule and the new API start the count again at 0.12.0 |
 
+Status at 0.12.1:
+
+| Item | Status |
+|---|---|
+| A late request release corrupting a reused cell (a stray 503, found by the gateway's soak) | Fixed (D-149), with a deterministic regression test |
+| net-io 0.7 or 0.8 | From 0.12.1 the feature accepts `>=0.7.2, <0.9` (D-150). When a serve-net on net-io 0.8 is published, move the tests and example to it and drop CI's lock step |
+| Release candidates | A fix with no API change: the count continues from 0.12.0 |
+
 Exit:
 - [ ] No API change needed by either consumer for two release candidates.
 
