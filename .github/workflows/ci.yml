@@ -34,6 +34,19 @@ jobs:
           toolchain: ${{ matrix.rust }}
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
+      # The feature accepts net-io 0.7.2 up to 0.8.x, and serve-net 0.10 (the
+      # tests and example) is on 0.7, so a fresh lockfile holds both and the
+      # serve-net tests would not compile. Lock one copy (D-150); the
+      # net-io-range job tests each end.
+      - name: Lock one net-io
+        shell: bash
+        run: |
+          cargo generate-lockfile
+          if [ "$(grep -c '^name = "net-io"$' Cargo.lock)" -gt 1 ]; then
+            v=$(grep -A1 '^name = "net-io"$' Cargo.lock | grep -o '0\.7\.[0-9]*' | head -1)
+            cargo update -p net-io@0.8 --precise "$v"
+          fi
+          test "$(grep -c '^name = "net-io"$' Cargo.lock)" -eq 1
       - name: Format
         run: cargo fmt --all -- --check
       - name: Clippy (default features)
@@ -48,14 +61,56 @@ jobs:
         run: cargo test --all-features
       - name: Test (no default features)
         run: cargo test --no-default-features
-      - name: Test in release (secret wiping and the ban and lift rate)
-        run: cargo test --release --all-features --test wipe --test edges
+      - name: Test in release (secret wiping, the ban and lift rate, cell reuse)
+        run: cargo test --release --all-features --test wipe --test edges --test reuse
       - name: Build examples
         run: cargo build --examples
       - name: Doc (all features)
         run: cargo doc --no-deps --all-features
         env:
           RUSTDOCFLAGS: "-D warnings"
+
+  net-io-range:
+    name: net-io ${{ matrix.end }} (${{ matrix.rust }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        end: ["0.7.2", "0.8"]
+        rust: [stable, "1.85"]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.rust }}
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: net-io-${{ matrix.end }}
+      - name: Resolve
+        run: cargo generate-lockfile
+      # The lowest net-io the feature accepts, one copy, every test.
+      - name: Pin net-io 0.7.2
+        if: matrix.end == '0.7.2'
+        run: |
+          cargo update -p net-io@0.8 --precise 0.7.2
+          cargo update -p net-io --precise 0.7.2
+          test "$(grep -A1 '^name = "net-io"$' Cargo.lock | grep -c '^version = "0.7.2"$')" -eq 1
+          test "$(grep -c '^name = "net-io"$' Cargo.lock)" -eq 1
+      - name: Clippy and test at 0.7.2
+        if: matrix.end == '0.7.2'
+        run: |
+          cargo clippy --all-targets --all-features -- -D warnings
+          cargo test --all-features
+      # The newest 0.8. serve-net 0.10 stays on 0.7, so its tests and the
+      # example are left out here; the rest run against 0.8.
+      - name: Clippy and test at the newest 0.8
+        if: matrix.end == '0.8'
+        run: |
+          cargo tree -e normal --features net-io --depth 1 | grep -E 'net-io v0\.8\.'
+          cargo clippy --lib --all-features -- -D warnings
+          cargo test --all-features --lib --test net_io --test replay
+          cargo test --all-features --doc
 
   security:
     name: Security (audit + deny)

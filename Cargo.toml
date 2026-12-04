@@ -70,8 +70,10 @@ better-bucket = { version = "1.1", default-features = false }
 # exception. Only the features bouncer uses.
 crypt-io = { version = "1.2", default-features = false, features = ["zeroize", "mac-blake3"] }
 # The transport the `net-io` feature plugs into (first-party, no dependencies
-# of its own). Optional: bouncer works with any transport.
-net-io = { version = "0.7.2", optional = true }
+# of its own). Optional: bouncer works with any transport. 0.7 and 0.8 both
+# carry the `Gate` trait bouncer implements, unchanged, so a server picks
+# either (D-150); CI tests both ends.
+net-io = { version = ">=0.7.2, <0.9", optional = true }
 
 
 # DEV DEPENDENCIES
