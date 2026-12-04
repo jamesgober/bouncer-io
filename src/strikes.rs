@@ -679,12 +679,8 @@ pub(crate) fn strike(
     let revoke_ticket = || {
         mark_revoked(cell, gen_, DenialCode::Forbidden);
         if st & 0xff == crate::registry::KIND_REQUEST {
-            let link = cell.link.load(Ordering::Relaxed);
-            mark_revoked(
-                shared.registry.cell((link >> 32) as u32),
-                link as u32,
-                DenialCode::Forbidden,
-            );
+            let (pi, pg) = cell.parent();
+            mark_revoked(shared.registry.cell(pi), pg, DenialCode::Forbidden);
         }
         shard.epoch.bump();
     };

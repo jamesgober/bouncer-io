@@ -383,8 +383,7 @@ fn eject_revoked(shared: &Shared, index: u32, idle: bool) -> u32 {
     if st & 0xff != KIND_CONNECTION {
         // A denied request ejects its connection when the revocation took
         // the connection too.
-        let link = cell.link.load(Ordering::Relaxed);
-        let (pi, pg) = ((link >> 32) as u32, link as u32);
+        let (pi, pg) = cell.parent();
         let pst = shared.registry.cell(pi).state.load(Ordering::Acquire);
         if generation(pst) == pg && pst & F_REVOKED != 0 {
             return eject_revoked(shared, pi, false);
@@ -432,8 +431,8 @@ pub(crate) fn direct_sweep(
         if matches_target(cell, target) && mark_revoked(cell, generation(st), code) {
             n += 1;
             if st & 0xff != KIND_CONNECTION && !keep_connection {
-                let link = cell.link.load(Ordering::Relaxed);
-                mark_revoked(shared.registry.cell((link >> 32) as u32), link as u32, code);
+                let (pi, pg) = cell.parent();
+                mark_revoked(shared.registry.cell(pi), pg, code);
             }
         }
     }

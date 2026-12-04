@@ -11,6 +11,14 @@
 
 ## [Unreleased]
 
+## [0.12.1] - 2026-12-04
+
+Fixes a live request under a live connection being denied 503. `docs/release/v0.12.1.md` has the details.
+
+### Fixed
+
+- A request released after its connection closed could change the cell it had once belonged to, when that cell had already been reused for a request under another connection. The reused request's record of its connection then pointed at the wrong generation, and its next full check denied it `Unavailable` and marked it revoked, though it and its connection were both live. A request counted against a connection that was released and reused in the same moment could do the same. Each cell now keeps its live-request count in a word that holds its own generation whatever the cell is used for, and a request's parent sits in a word no count touches, so a late update aimed at an earlier generation changes nothing (D-149).
+
 ## [0.12.0] - 2026-11-25
 
 A revocation no longer refuses binds on tickets issued after it, budget classes meter work on long-lived connections, and the tests run on serve-net 0.9. `docs/release/v0.12.0.md` has the upgrade notes.
